@@ -10647,6 +10647,164 @@ def relocate_schf_to_middle_phase(structures, cayd_w, unit_to_m,
         'SHIFT_M','STATUS','REASON','PHASE_WIRES','MID_WIRE_ID'])
 
 
+def recover_verified_shared_sections(final_wires, span_edges, structures_xy, structures_final,
+                                     cayd_w, client, kmz, csi, selected_rows, unit_to_m):
+    """Logical shared section, after physical topology and ground/role sampling.
+
+    Only reviewed mappings are eligible for automatic UAT repair. Other missing
+    identities are reported, never inferred from the name TAP or proximity alone.
+    Physical wire geometry/count and parent circuit products are not changed.
+    """
+    qa = []
+    columns = ['ROW', 'CIRCUIT', 'PARENT', 'STATUS', 'REASON', 'N_SPANS', 'N_SUPPORTS', 'N_PHASE']
+    approved = {('NH_09', 'K165TAP'): 'K165'}
+    scope = set(selected_rows or [r for x in span_edges.get('ROWS', span_edges['ROW']) for r in _split_rows(x)])
+    def tokens(value):
+        return {circuit_key(x) for x in _split_rows(value)}
+    def in_row(frame, row):
+        return frame.get('ROWS', frame['ROW']).map(lambda v: row in _split_rows(v))
+    def note(row, target, parent, status, reason, ns=0, nt=0, nw=0):
+        qa.append(dict(zip(columns, (row, target, parent, status, reason, ns, nt, nw))))
+    def require(ok, reason):
+        if not ok:
+            raise ValueError(reason)
+    def concat(frame, records):
+        return gpd.GeoDataFrame(pd.concat([frame, rows_to_gdf(records, frame.crs)], ignore_index=True),
+                                geometry='geometry', crs=frame.crs)
+    if not unit_to_m > 0:
+        raise ValueError('Invalid coordinate unit')
+    # Use immutable baseline when searching, not rows created by this rule.
+    base = span_edges.copy()
+    for key, meta in sorted(kmz.items()):
+        for row, ref in sorted(meta.get('rows', {}).items()):
+            if row not in scope or ref is None or ref.is_empty or ref.length <= 0:
+                continue
+            own = base[in_row(base, row) & base['CIRCUIT'].map(circuit_key).eq(key)]
+            if not own.empty:
+                # Report substantial uncovered reference following another circuit;
+                # never extend a partly delivered circuit automatically.
+                own_geom = unary_union(list(own.geometry))
+                missing = ref.difference(own_geom.buffer(5.0 / unit_to_m))
+                if missing.length * unit_to_m > 20.0:
+                    nearby = base[in_row(base, row) & ~base['CIRCUIT'].map(circuit_key).eq(key)]
+                    for c, group in nearby.groupby('CIRCUIT'):
+                        geom = unary_union(list(group.geometry))
+                        if missing.intersection(geom.buffer(5.0 / unit_to_m)).length * unit_to_m > 20.0:
+                            note(row, key, txt(c), 'REVIEW', 'PARTIAL_REFERENCE_OVERLAP_OTHER_CIRCUIT')
+                continue  # never overwrite existing physical or partial target
+            if key in set(final_wires['CIRCUIT'].map(circuit_key)):
+                note(row, key, '', 'REVIEW', 'TARGET_EXISTS_OTHER_ROW'); continue
+            parent = approved.get((row, key))
+            if parent is None:
+                nearby = base[in_row(base, row)]
+                for c, group in nearby.groupby('CIRCUIT'):
+                    geom = unary_union(list(group.geometry))
+                    if ref.intersection(geom.buffer(5.0 / unit_to_m)).length >= 0.95 * ref.length:
+                        note(row, key, txt(c), 'REVIEW', 'UNAPPROVED_SHARED_SECTION_CANDIDATE')
+                continue
+            target = txt(client.get(key, {}).get('line_no')) or 'K165 TAP'
+            try:
+                require(os.environ.get('BAKERY_CAYD_DEDUPE', 'support').strip().lower() != 'circuit', 'PHYSICAL_SUPPORT_DEDUPE_REQUIRED')
+                pm = kmz.get(parent, {})
+                pref = pm.get('rows', {}).get(row)
+                require(pref is not None and not pref.is_empty, 'PARENT_REFERENCE_MISSING')
+                voltage, company, gid = circuit_attributes(key, target, client, kmz)
+                pv, pc, _ = circuit_attributes(parent, parent, client, kmz)
+                require(bool(voltage and company) and (voltage, company) == (pv, pc), 'VOLTAGE_OR_COMPANY_CONFLICT')
+                require(ref.intersection(pref.buffer(5.0 / unit_to_m)).length >= 0.95 * ref.length, 'REFERENCE_OVERLAP_INSUFFICIENT')
+                buf = ref.buffer(5.0 / unit_to_m)
+                candidates = base[in_row(base, row) & base['CIRCUIT'].map(circuit_key).eq(parent)]
+                candidates = candidates[candidates.geometry.map(lambda g: g.length > 0 and g.intersection(buf).length >= 0.90 * g.length)]
+                require(len(candidates) >= 2 and candidates['BUNDLE_ID'].is_unique, 'NO_UNIQUE_SPAN_CHAIN')
+                geom = unary_union(list(candidates.geometry))
+                require(ref.intersection(geom.buffer(5.0 / unit_to_m)).length >= 0.99 * ref.length, 'TARGET_COVERAGE_INSUFFICIENT')
+                degree = Counter(); adjacency = defaultdict(set)
+                for _, r in candidates.iterrows():
+                    a, b = txt(r['STRUCT_A']), txt(r['STRUCT_B'])
+                    require(a and b and a != b, 'INVALID_SUPPORT_PAIR')
+                    degree.update([a, b]); adjacency[a].add(b); adjacency[b].add(a)
+                require(len(degree) == len(candidates)+1 and list(degree.values()).count(1) == 2 and max(degree.values()) == 2, 'NOT_SINGLE_UNBRANCHED_CHAIN')
+                seen = set(); stack = [next(iter(degree))]
+                while stack:
+                    a = stack.pop()
+                    if a not in seen:
+                        seen.add(a); stack.extend(adjacency[a] - seen)
+                require(len(seen) == len(degree), 'DISCONNECTED_CHAIN')
+                parent_st = structures_final[in_row(structures_final, row) & structures_final['CIRCUIT'].map(circuit_key).eq(parent)]
+                parent_st = parent_st[parent_st['TOPO_ID'].map(txt).isin(degree)]
+                require(len(parent_st) == len(degree) and parent_st['TOPO_ID'].is_unique, 'AMBIGUOUS_PHYSICAL_SUPPORTS')
+                require(not structures_final['CIRCUIT'].map(circuit_key).eq(key).any(), 'TARGET_STRUCTURES_ALREADY_PRESENT')
+                points = {txt(r.TOPO_ID): r.geometry for _, r in parent_st.iterrows()}
+                src_pack = csi.get('groups', {}).get(key)
+                require(src_pack is not None, 'TARGET_SOURCE_STRUCTURES_MISSING')
+                src = src_pack[0]
+                require(len(src) == len(degree), 'TARGET_SOURCE_COUNT_MISMATCH')
+                occupied = {txt(x).lower() for x in structures_final.get('GLOBALID', []) if txt(x)}
+                occupied.update(txt(x).lower() for x in structures_final.get('SRC_GID', []) if txt(x))
+                matched = set(); new_st = []
+                for _, r in parent_st.iterrows():
+                    name = txt(r.get('STRUCT_ID'))
+                    opts = src[src['STRUCTURE_'].map(txt).eq(name)]
+                    opts = opts[opts.geometry.distance(r.geometry) * unit_to_m <= 15.0]
+                    require(len(opts) == 1 and bool(name), 'AMBIGUOUS_SOURCE_SUPPORT_MATCH')
+                    source = opts.iloc[0]; sgid = txt(source.get('GLOBALID')).lower()
+                    require(sgid and sgid not in matched and sgid not in occupied, 'TARGET_GLOBALID_CONFLICT')
+                    matched.add(sgid)
+                    rec = r.to_dict()
+                    rec.update(client_structure_all_values(source, csi))
+                    rec.update(client_structure_values(source, txt(r.TOPO_ID)))
+                    rec.update(ROW=row, CIRCUIT=target, VOLTAGE=voltage, COMPANY=company,
+                               GLOBALID=txt(source.get('GLOBALID')), SRC_DIST_M=float(source.geometry.distance(r.geometry))*unit_to_m,
+                               SRC_MATCH='VERIFIED_SHARED_SECTION', IS_DUMMY=0, geometry=r.geometry)
+                    new_st.append(rec)
+                row_w = cayd_w[in_row(cayd_w, row)]
+                require(not row_w['CIRCUIT'].map(lambda x: key in tokens(x)).any(), 'TARGET_PHYSICAL_WIRES_ALREADY_PRESENT')
+                parent_w = row_w[row_w['CIRCUIT'].map(circuit_key).eq(parent)]
+                phase_ids = set(); shared_ids = set()
+                for _, r in candidates.iterrows():
+                    a,b = points[txt(r.STRUCT_A)], points[txt(r.STRUCT_B)]
+                    hits = []
+                    for j, w in parent_w.iterrows():
+                        if w.geometry is None or w.geometry.geom_type != 'LineString':
+                            continue
+                        p,q = Point(w.geometry.coords[0][:2]), Point(w.geometry.coords[-1][:2])
+                        d = min(max(p.distance(a),q.distance(b)),max(p.distance(b),q.distance(a))) * unit_to_m
+                        if d <= 15.0:
+                            hits.append((j, txt(w.WIRE_ID), txt(w.WIRE_TYPE).upper()))
+                    phase = {i for _, i, role in hits if role == 'PHASE'}
+                    require(len(phase) == 3 and sum(role == 'PHASE' for _, _, role in hits) == 3 and txt(r.WIRE_ID) in phase and not phase.intersection(phase_ids), 'PHYSICAL_PHASE_BUNDLE_NOT_UNIQUE')
+                    phase_ids.update(phase); shared_ids.update(j for j, _, role in hits if role in {'PHASE','EARTH'})
+                # No automatic wire multi-attribution without explicit UAT opt-in.
+                # Structures already follow existing support-level dedupe logic.
+                spans = []
+                for _, r in candidates.iterrows():
+                    d = r.to_dict(); d.update(ROW=row, CIRCUIT=target, VOLTAGE=voltage, COMPANY=company, GLOBALID=gid)
+                    if 'ROWS' in d: d['ROWS'] = row
+                    spans.append(d)
+                g = _join_near_endpoints(geom, 0.5 / unit_to_m)
+                require(g.geom_type in ('LineString','MultiLineString') and g.is_valid, 'INVALID_SHARED_2D_GEOMETRY')
+                fw = dict(ROW=row, CIRCUIT=target, VOLTAGE=voltage, COMPANY=company, GLOBALID=gid,
+                          N_SPANS=len(spans), LENGTH_M=g.length*unit_to_m, geometry=g)
+                new_xy = [{**{k: v for k,v in r.items() if k in structures_xy.columns},
+                           'geometry': Point(r['geometry'].x,r['geometry'].y)} for r in new_st]
+                # Prepare all replacements before publishing any of them.
+                f2 = concat(final_wires, [fw]); e2 = concat(span_edges, spans)
+                s2 = concat(structures_final, new_st); x2 = concat(structures_xy, new_xy)
+                w2 = cayd_w.copy()
+                if 'SHARED_CIRCUIT' not in w2.columns:
+                    w2['SHARED_CIRCUIT'] = ''
+                for j in shared_ids:
+                    w2.at[j, 'SHARED_CIRCUIT'] = target
+                if os.environ.get('BAKERY_SHARED_WIRE_MEMBERSHIP', '').strip() == '1':
+                    for j in shared_ids:
+                        w2.at[j, 'CIRCUIT'] = txt(w2.at[j, 'CIRCUIT'])+';'+target
+                final_wires,span_edges,structures_final,structures_xy,cayd_w = f2,e2,s2,x2,w2
+                note(row, target, parent, 'INFO', 'VERIFIED_SHARED_SECTION_ADDED', len(spans), len(new_st), len(phase_ids))
+            except (ValueError, KeyError, TypeError) as exc:
+                note(row, target, parent, 'REVIEW', str(exc))
+    return final_wires, span_edges, structures_xy, structures_final, cayd_w, pd.DataFrame(qa, columns=columns)
+
+
 def run_geometry_stage(
     wires_path: Path,
     points_path: Path,
@@ -10952,6 +11110,15 @@ def run_geometry_stage(
         if not row_boundary_qa.empty:
             info("RoW boundaries at Structures: " + ", ".join(
                 f"{k} {v}" for k, v in row_boundary_qa["KIND"].value_counts().items()))
+        # Shared logical identities are resolved only after physical geometry and
+        # LiDAR role/ground sampling; no additional physical conductors are made.
+        (final_wires, span_edges, structures_xy, structures_final,
+         cayd_w, shared_section_qa) = recover_verified_shared_sections(
+            final_wires, span_edges, structures_xy, structures_final,
+            cayd_w, client, kmz, csi, selected_rows, u2m
+        )
+        shared_section_qa.to_csv(output/"01_shared_section_qa.csv", index=False)
+        info(f"Shared section QA: {len(shared_section_qa)} findings")
         cayd_structures=build_caydence_structures_by_row(
             structures_final,selected_rows
         )
