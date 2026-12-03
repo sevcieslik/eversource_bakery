@@ -5481,7 +5481,10 @@ def dedupe_caydence_structures(out: gpd.GeoDataFrame, same_xy_m: float | None = 
             except Exception:
                 sd = 1e9
             scored.append((-filled(r), int(dummy), sd, txt(r.get("CIRCUIT")), i))
-        scored.sort()
+        # A logical shared-section alias must not replace the original physical
+        # support's attribution in the RoW-level Caydence product.
+        scored.sort(key=lambda sc: (
+            txt(out.loc[sc[-1]].get("SRC_MATCH")) == "VERIFIED_SHARED_SECTION", sc))
         keep = scored[0][-1]
         for sc in scored[1:]:
             i = sc[-1]
