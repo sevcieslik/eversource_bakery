@@ -4284,7 +4284,7 @@ def build_management_unit_product(
         max_chunks = max(max_chunks, len(chunks))
         rows.append((r, chunks, mu_idx))
 
-    internal_drop = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW"}
+    internal_drop = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW", "SOURCE_MU_ID"}
     records = []
     for r, chunks, mu_idx in rows:
         rec = {}
@@ -4326,7 +4326,7 @@ def write_row_products(
     for row, sg in management_units.groupby("ROW", sort=False):
         if not txt(row):
             continue
-        internal = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW"}
+        internal = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW", "SOURCE_MU_ID"}
         cols = [c for c in sg.columns if c not in internal and c != "geometry"] + ["geometry"]
         out = rdir / f"{safe_filename(row)}_Management_Unit_{year}.shp"
         _remove_shapefile(out)
@@ -7308,7 +7308,7 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
     Boundary touches and intersections <= min_area_m2 are ignored.
     """
     columns = ["ROW", "MU_ID", "SOURCE_ROW", "ASSIGNED_ROW", "OTHER_ROWS",
-               "OVERLAP_M2", "REMAINING_M2", "REASON", "SEVERITY"]
+               "OVERLAP_M2", "REMAINING_M2", "REASON", "SEVERITY", "DELIVERY_MU_ID"]
     out = mus.copy().reset_index(drop=True)
     qa = []
     scale = unit_to_metre(CRS.from_user_input(mus.crs)) ** 2
@@ -7319,9 +7319,10 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
     refs = {row_key(a["ROW"]): (txt(a["ROW"]), clean(a["geometry"]))
             for a in aois.values() if a.get("geometry") is not None
             and not a["geometry"].is_empty and a.get("CRS_COMPATIBLE", 1)}
-    if not refs:
-        return out, pd.DataFrame(qa, columns=columns)
     source = out["ROW"].map(row_key)
+    if not refs:
+        out = rename_reassigned_management_units(out, source, sow_refs, min_area_m2, qa)
+        return out, pd.DataFrame(qa, columns=columns)
     geoms = [clean(g) for g in out.geometry]
     spatial = gpd.GeoSeries(geoms, crs=mus.crs).sindex
     ref_keys = sorted(refs)
@@ -7357,6 +7358,9 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
             if not sow_refs or key not in sow_refs or source.iloc[i] not in sow_refs:
                 report("MU_SOW_SCOPE_UNVERIFIED", row, i, overlap=overlap)
                 continue
+            if area(geoms[i].intersection(sow_refs[key][1])) <= min_area_m2:
+                report("MU_TARGET_NOT_IN_SOW", row, i, overlap=overlap)
+                continue
             others = [conflict_keys[int(j)] for j in ref_index.query(geoms[i], predicate="intersects")
                       if conflict_keys[int(j)] != key and area(geoms[i].intersection(ref_series.iloc[int(j)])) > min_area_m2]
             if others:
@@ -7373,8 +7377,10 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
         report("MU_ROW_REASSIGNED", row, i, assigned=row, overlap=area(geoms[i].intersection(gaps[key])))
         accepted[key].append(geoms[i])
         out.at[i, "ROW"] = row
+    out = rename_reassigned_management_units(out, source, sow_refs, min_area_m2, qa)
     for key, gap in gaps.items():
-        remaining = gap.difference(unary_union(accepted[key])) if accepted[key] else gap
+        final_mus = [geoms[i] for i in range(len(out)) if row_key(out.at[i, "ROW"]) == key and source.iloc[i] != key]
+        remaining = gap.difference(unary_union(final_mus)) if final_mus else gap
         if area(remaining) > min_area_m2:
             report("MU_COVERAGE_GAP", refs[key][0], remaining=area(remaining))
     return out, pd.DataFrame(qa, columns=columns)
@@ -10808,6 +10814,182 @@ def recover_verified_shared_sections(final_wires, span_edges, structures_xy, str
     return final_wires, span_edges, structures_xy, structures_final, cayd_w, pd.DataFrame(qa, columns=columns)
 
 
+def recover_discarded_branch_supports(dropped, bundles, raw_points, existing,
+                                      cayd_w, csi, client, kmz, selected_rows, unit_to_m):
+    """Recover supported circuit memberships, not rejected 2D paths.
+
+    UAT: one real POA marker, unique source record within 15 m, and an observed
+    bundle of three phase conductors with one circuit and ROW. Ground Z is
+    sampled by the normal caller. Never infer membership from LINE_NO alone.
+    """
+    columns = ['CIRCUIT', 'TOPO_ID', 'ROW', 'BUNDLE_ID', 'STRUCT_ID', 'STATUS', 'REASON']
+    audit, additions = [], []
+    if dropped is None or dropped.empty or raw_points is None or raw_points.empty:
+        return existing, rows_to_gdf([], existing.crs), pd.DataFrame(audit, columns=columns)
+    if unit_to_m <= 0:
+        raise ValueError('Invalid project coordinate units')
+    members = structure_members_by_topology(raw_points)
+    blookup = {int(b['BUNDLE_ID']): b for b in bundles}
+    wire_by_source = defaultdict(list)
+    for _, w in cayd_w.iterrows():
+        if pd.notna(w.get('SOURCE_IDX')):
+            wire_by_source[int(w['SOURCE_IDX'])].append(w)
+    present = {(circuit_key(r.get('CIRCUIT')), txt(r.get('TOPO_ID'))) for _, r in existing.iterrows()}
+    occupied = defaultdict(list)
+    for _, r in existing.iterrows():
+        gid = (txt(r.get('GLOBALID')) or txt(r.get('SRC_GID'))).lower()
+        if gid:
+            occupied[gid].append((txt(r.get('TOPO_ID')), r.geometry))
+    global_pack = csi.get('global')
+    source_counts = Counter(txt(x).lower() for x in global_pack[0]['GLOBALID']) if global_pack else Counter()
+    circuit_points = defaultdict(list)
+    for _, r in existing.iterrows():
+        circuit_points[circuit_key(r.get('CIRCUIT'))].append(r.geometry)
+    scope = set(selected_rows or [])
+    claims = defaultdict(list)
+    def log(c, t, row, bid, sid, status, reason):
+        audit.append(dict(zip(columns, (c, t, row, bid, sid, status, reason))))
+    for _, d in dropped.iterrows():
+        if txt(d.get('REASON')) != 'BRANCH_ATTRIBUTION_REVIEW':
+            continue
+        bid = int(d['BUNDLE_ID']); b = blookup.get(bid)
+        c = txt(d.get('CIRCUIT')); key = circuit_key(c)
+        if b is None or not key or circuit_key(b.get('CIRCUIT')) != key:
+            continue
+        allowed = set(kmz.get(key, {}).get('rows', {}))
+        voltage, company, _ = circuit_attributes(key, c, client, kmz)
+        rows = set(); phases = set(); invalid = False
+        for wi in b.get('ALL_WIRE_ROWS', []):
+            for w in wire_by_source.get(int(wi), []):
+                if txt(w.get('WIRE_TYPE')).upper() != 'PHASE':
+                    continue
+                if (circuit_key(w.get('CIRCUIT')) != key or
+                        normalise_voltage(w.get('VOLTAGE')) != normalise_voltage(voltage)):
+                    invalid = True; continue
+                phases.add(txt(w.get('WIRE_ID')))
+                rows.add(txt(w.get('ROW')))
+        valid_rows = rows & allowed
+        if scope:
+            valid_rows &= scope
+        if invalid or len(phases) != 3 or '' in phases or len(rows) != 1 or len(valid_rows) != 1:
+            log(c, '', '', bid, '', 'REVIEW', 'BRANCH_PHASE_OR_ROW_AMBIGUOUS'); continue
+        row = next(iter(valid_rows))
+        for side in ('STRUCT_A', 'STRUCT_B'):
+            topo = txt(b.get(side))
+            if topo and (key, topo) not in present:
+                claims[(key, topo)].append((c, row, bid, voltage, company))
+    for (key, topo), evidence in sorted(claims.items()):
+        c, row, bid, voltage, company = evidence[0]
+        bids = ';'.join(str(x) for x in sorted({v[2] for v in evidence}))
+        def refuse(reason, sid=''):
+            log(c, topo, row, bids, sid, 'REVIEW', reason)
+        if len({v[1] for v in evidence}) != 1:
+            refuse('MULTIPLE_ROW_CLAIMS'); continue
+        pts = members.get(topo, [])
+        if len(pts) != 1:
+            refuse('MISSING_OR_MULTIPLE_POA_MARKERS'); continue
+        p = pts[0]; point = Point(float(p.geometry.x), float(p.geometry.y))
+        if any(g.distance(point) * unit_to_m <= 1.0 for g in circuit_points[key]):
+            refuse('NEAR_EXISTING_DIFFERENT_TOPOLOGY'); continue
+        pack = csi.get('groups', {}).get(key)
+        if pack is None:
+            refuse('NO_SOURCE_CIRCUIT'); continue
+        indexes = pack[1].query_ball_point([point.x, point.y], 15.0 / unit_to_m)
+        if len(indexes) != 1:
+            refuse('SOURCE_MATCH_NOT_UNIQUE'); continue
+        src = pack[0].iloc[indexes[0]]
+        gid = txt(src.get('GLOBALID')).lower(); sid = txt(src.get('STRUCTURE_'))
+        if not gid or source_counts[gid] != 1 or not sid:
+            refuse('SOURCE_ID_NOT_UNIQUE', sid); continue
+        if any(t != topo for t, _ in occupied[gid]):
+            refuse('GLOBALID_ON_DIFFERENT_PHYSICAL_SUPPORT', sid); continue
+        # Same physical support may carry several circuits; retain its unique
+        # source GLOBALID for each circuit-specific Product 45 record.
+        attrs = client_structure_values(src, topo)
+        rec = {k: None for k in existing.columns if k != 'geometry'}
+        rec.update(client_structure_all_values(src, csi)); rec.update(attrs)
+        rec.update(ROW=row, CIRCUIT=c, VOLTAGE=voltage, COMPANY=company,
+                   GLOBALID=txt(src.get('GLOBALID')), TOPO_ID=topo,
+                   PATH_ROLE='RECOVERED_BRANCH_POA', SRC_MATCH='BRANCH_POA_SOURCE_PHASE',
+                   SRC_DIST_M=float(src.geometry.distance(point))*unit_to_m,
+                   IS_DUMMY=0, POS_RULE='SINGLE_DXF_MARKER', POS_SOURCE='CONTRACTOR',
+                   POS_CONF='HIGH', TOP_POINT_ID=txt(p.get('POINT_ID')),
+                   TOP_X=point.x, TOP_Y=point.y, TOP_Z=float(p.get('Z', np.nan)),
+                   N_TOP_CAND=1, N_STRUCTURAL=1, GROUND_Z=np.nan, Z_SOURCE='PENDING_LIDAR',
+                   geometry=point)
+        additions.append(rec); occupied[gid].append((topo, point))
+        circuit_points[key].append(point); present.add((key, topo))
+        log(c, topo, row, bids, sid, 'INFO', 'RECOVERED_PHYSICAL_SUPPORT_MEMBERSHIP')
+    extra = rows_to_gdf(additions, existing.crs)
+    return existing, extra, pd.DataFrame(audit, columns=columns)
+
+
+def rename_reassigned_management_units(out, original_rows, sow_refs, min_area_m2, qa):
+    """Give spatially reassigned MUs destination IDs with global stable numbering.
+
+    Reserve all client IDs; calculate the naming plan using the complete SoW and
+    source dataset, independently of local AOI/cluster selection. Keep source
+    identity in QA, never create a second polygon or modify source geometry.
+    """
+    out = out.copy()
+    out['SOURCE_MU_ID'] = out['MU_ID'].map(txt)
+    ids = out['SOURCE_MU_ID'].str.upper()
+    if ids.eq('').any() or ids.duplicated().any():
+        raise RuntimeError('Missing/duplicate source MU_ID: resolve source ambiguity before export')
+    valid = out.geometry.notna() & ~out.geometry.is_empty
+    if out.loc[valid].geometry.normalize().to_wkb().duplicated().any():
+        raise RuntimeError('Duplicate source MU polygon: resolve ownership before export')
+    if not sow_refs:
+        return out
+    scale = unit_to_metre(CRS.from_user_input(out.crs)) ** 2
+    keys = sorted(sow_refs)
+    refs = gpd.GeoSeries([sow_refs[k][1] for k in keys], crs=out.crs)
+    idx = refs.sindex
+    targets = defaultdict(list); owner = {}
+    for i, geom in out.geometry.items():
+        if geom is None or geom.is_empty:
+            continue
+        test = geom if geom.is_valid else geom.buffer(0)
+        hits = [keys[int(j)] for j in idx.query(test, predicate='intersects')
+                if test.intersection(refs.iloc[int(j)]).area * scale > min_area_m2]
+        if len(hits) == 1 and hits[0] != original_rows.iloc[i]:
+            owner[i] = hits[0]; targets[hits[0]].append(i)
+    reserved = set(ids); names = {}
+    for k, indexes in sorted(targets.items()):
+        prefix = txt(sow_refs[k][0]).replace('_', '-').upper()
+        # New sequence numbers are allocated after the highest original ID for
+        # this ROW, including IDs on MUs that are not in the current cluster.
+        suffixes = [int(x[len(prefix)+1:]) for x in reserved
+                    if x.startswith(prefix+'-') and x[len(prefix)+1:].isdigit()]
+        seq = max(suffixes, default=0) + 1
+        def order(i):
+            name = out.at[i, 'SOURCE_MU_ID']; base, _, tail = name.rpartition('-')
+            return (base.upper(), int(tail) if tail.isdigit() else -1, name)
+        for i in sorted(indexes, key=order):
+            name = f'{prefix}-{seq}'
+            while name.upper() in reserved:
+                seq += 1; name = f'{prefix}-{seq}'
+            names[i] = name; reserved.add(name.upper()); seq += 1
+    for i, r in out.iterrows():
+        target = row_key(r['ROW'])
+        if target == original_rows.iloc[i]:
+            continue
+        if owner.get(i) != target or i not in names:
+            # Do not publish an AOI-only ownership change contradicted by SoW.
+            old = sow_refs.get(original_rows.iloc[i], (txt(r.get('MU_ROW_RAW')).replace('-', '_'), None))[0]
+            out.at[i, 'ROW'] = old
+            qa.append({'ROW': r['ROW'], 'MU_ID': r['SOURCE_MU_ID'], 'SOURCE_ROW': old,
+                       'ASSIGNED_ROW': old, 'REASON': 'MU_REASSIGNMENT_NOT_EXCLUSIVE_IN_SOW', 'SEVERITY': 'REVIEW'})
+            continue
+        out.at[i, 'MU_ID'] = names[i]
+        qa.append({'ROW': r['ROW'], 'MU_ID': r['SOURCE_MU_ID'], 'SOURCE_ROW': sow_refs[original_rows.iloc[i]][0],
+                   'ASSIGNED_ROW': r['ROW'], 'DELIVERY_MU_ID': names[i],
+                   'REASON': 'MU_DELIVERY_ID_RENAMED', 'SEVERITY': 'INFO'})
+    if out['MU_ID'].str.upper().duplicated().any():
+        raise RuntimeError('Duplicate delivery MU_ID: no MU export permitted')
+    return out
+
+
 def run_geometry_stage(
     wires_path: Path,
     points_path: Path,
@@ -11103,6 +11285,22 @@ def run_geometry_stage(
         confirmed = int((lidar_role_qa.get("METHOD", pd.Series(dtype=str)) == "LIDAR_CLASS_187_210").sum())
         uncertain = int((lidar_role_qa.get("METHOD", pd.Series(dtype=str)) == "INSUFFICIENT_LIDAR").sum())
         info(f"Caydence LiDAR conductor roles: {confirmed:,} class-confirmed; {uncertain:,} unconfirmed (QA CSV)")
+
+        # Recover physical branch POAs independently of the retained 2D path.
+        _, recovered_branch_poa, branch_support_qa = recover_discarded_branch_supports(
+            dropped, bundles, raw_points, structures_xy, cayd_w, csi, client, kmz,
+            selected_rows, u2m
+        )
+        branch_support_qa.to_csv(output/"01_branch_support_recovery.csv", index=False)
+        if not recovered_branch_poa.empty:
+            recovered_z, recovered_ground_qa = add_ground_elevation_from_lidar(
+                recovered_branch_poa.reset_index(drop=True), lidar_source, crs, u2m, td,
+                wire_votes=None, workers=lidar_workers
+            )
+            structures_xy = gpd.GeoDataFrame(pd.concat([structures_xy, recovered_branch_poa], ignore_index=True), geometry="geometry", crs=crs)
+            structures_final = gpd.GeoDataFrame(pd.concat([structures_final, recovered_z], ignore_index=True), geometry="geometry", crs=crs)
+            ground_qa = gpd.GeoDataFrame(pd.concat([ground_qa, recovered_ground_qa], ignore_index=True), geometry="geometry", crs=crs)
+        info(f"Recovered discarded-branch physical support memberships: {len(recovered_branch_poa)}")
 
         # Caydence Structures are exactly the final 3D circuit Structure product,
         # simply collected at RoW level instead of split into Circuit folders.
@@ -13367,7 +13565,7 @@ def run_points_stage(
                 mg=management_units[management_units['ROW']==row].copy()
                 if mg.empty: continue
                 out=delivery_dir(deliverables,'management_units',row=row)/f"{safe_filename(row)}_Management_Unit_{year}.shp"
-                internal={'MU_IDX','MU_LAYER','MU_ROW_RAW'}
+                internal={'MU_IDX','MU_LAYER','MU_ROW_RAW','SOURCE_MU_ID'}
                 cols=[c for c in mg.columns if c not in internal and c!='geometry']+['geometry']
                 _write_clean_shapefile(mg,out,cols)
                 inventory.append({'PRODUCT':'Management Units','ROW':row,'DELIVERY_FILE':out.name,'STATUS':'WRITTEN'})
