@@ -4284,7 +4284,7 @@ def build_management_unit_product(
         max_chunks = max(max_chunks, len(chunks))
         rows.append((r, chunks, mu_idx))
 
-    internal_drop = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW", "SOURCE_MU_ID"}
+    internal_drop = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW"}
     records = []
     for r, chunks, mu_idx in rows:
         rec = {}
@@ -4326,7 +4326,7 @@ def write_row_products(
     for row, sg in management_units.groupby("ROW", sort=False):
         if not txt(row):
             continue
-        internal = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW", "SOURCE_MU_ID"}
+        internal = {"MU_IDX", "MU_LAYER", "MU_ROW_RAW"}
         cols = [c for c in sg.columns if c not in internal and c != "geometry"] + ["geometry"]
         out = rdir / f"{safe_filename(row)}_Management_Unit_{year}.shp"
         _remove_shapefile(out)
@@ -7308,7 +7308,7 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
     Boundary touches and intersections <= min_area_m2 are ignored.
     """
     columns = ["ROW", "MU_ID", "SOURCE_ROW", "ASSIGNED_ROW", "OTHER_ROWS",
-               "OVERLAP_M2", "REMAINING_M2", "REASON", "SEVERITY", "DELIVERY_MU_ID"]
+               "OVERLAP_M2", "REMAINING_M2", "REASON", "SEVERITY"]
     out = mus.copy().reset_index(drop=True)
     qa = []
     scale = unit_to_metre(CRS.from_user_input(mus.crs)) ** 2
@@ -7319,10 +7319,9 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
     refs = {row_key(a["ROW"]): (txt(a["ROW"]), clean(a["geometry"]))
             for a in aois.values() if a.get("geometry") is not None
             and not a["geometry"].is_empty and a.get("CRS_COMPATIBLE", 1)}
-    source = out["ROW"].map(row_key)
     if not refs:
-        out = rename_reassigned_management_units(out, source, sow_refs, min_area_m2, qa)
         return out, pd.DataFrame(qa, columns=columns)
+    source = out["ROW"].map(row_key)
     geoms = [clean(g) for g in out.geometry]
     spatial = gpd.GeoSeries(geoms, crs=mus.crs).sindex
     ref_keys = sorted(refs)
@@ -7358,9 +7357,6 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
             if not sow_refs or key not in sow_refs or source.iloc[i] not in sow_refs:
                 report("MU_SOW_SCOPE_UNVERIFIED", row, i, overlap=overlap)
                 continue
-            if area(geoms[i].intersection(sow_refs[key][1])) <= min_area_m2:
-                report("MU_TARGET_NOT_IN_SOW", row, i, overlap=overlap)
-                continue
             others = [conflict_keys[int(j)] for j in ref_index.query(geoms[i], predicate="intersects")
                       if conflict_keys[int(j)] != key and area(geoms[i].intersection(ref_series.iloc[int(j)])) > min_area_m2]
             if others:
@@ -7377,10 +7373,8 @@ def assign_management_units_to_aoi(mus, aois, min_area_m2=1.0, sow_refs=None):
         report("MU_ROW_REASSIGNED", row, i, assigned=row, overlap=area(geoms[i].intersection(gaps[key])))
         accepted[key].append(geoms[i])
         out.at[i, "ROW"] = row
-    out = rename_reassigned_management_units(out, source, sow_refs, min_area_m2, qa)
     for key, gap in gaps.items():
-        final_mus = [geoms[i] for i in range(len(out)) if row_key(out.at[i, "ROW"]) == key and source.iloc[i] != key]
-        remaining = gap.difference(unary_union(final_mus)) if final_mus else gap
+        remaining = gap.difference(unary_union(accepted[key])) if accepted[key] else gap
         if area(remaining) > min_area_m2:
             report("MU_COVERAGE_GAP", refs[key][0], remaining=area(remaining))
     return out, pd.DataFrame(qa, columns=columns)
@@ -10924,72 +10918,6 @@ def recover_discarded_branch_supports(dropped, bundles, raw_points, existing,
     return existing, extra, pd.DataFrame(audit, columns=columns)
 
 
-def rename_reassigned_management_units(out, original_rows, sow_refs, min_area_m2, qa):
-    """Give spatially reassigned MUs destination IDs with global stable numbering.
-
-    Reserve all client IDs; calculate the naming plan using the complete SoW and
-    source dataset, independently of local AOI/cluster selection. Keep source
-    identity in QA, never create a second polygon or modify source geometry.
-    """
-    out = out.copy()
-    out['SOURCE_MU_ID'] = out['MU_ID'].map(txt)
-    ids = out['SOURCE_MU_ID'].str.upper()
-    if ids.eq('').any() or ids.duplicated().any():
-        raise RuntimeError('Missing/duplicate source MU_ID: resolve source ambiguity before export')
-    valid = out.geometry.notna() & ~out.geometry.is_empty
-    if out.loc[valid].geometry.normalize().to_wkb().duplicated().any():
-        raise RuntimeError('Duplicate source MU polygon: resolve ownership before export')
-    if not sow_refs:
-        return out
-    scale = unit_to_metre(CRS.from_user_input(out.crs)) ** 2
-    keys = sorted(sow_refs)
-    refs = gpd.GeoSeries([sow_refs[k][1] for k in keys], crs=out.crs)
-    idx = refs.sindex
-    targets = defaultdict(list); owner = {}
-    for i, geom in out.geometry.items():
-        if geom is None or geom.is_empty:
-            continue
-        test = geom if geom.is_valid else geom.buffer(0)
-        hits = [keys[int(j)] for j in idx.query(test, predicate='intersects')
-                if test.intersection(refs.iloc[int(j)]).area * scale > min_area_m2]
-        if len(hits) == 1 and hits[0] != original_rows.iloc[i]:
-            owner[i] = hits[0]; targets[hits[0]].append(i)
-    reserved = set(ids); names = {}
-    for k, indexes in sorted(targets.items()):
-        prefix = txt(sow_refs[k][0]).replace('_', '-').upper()
-        # New sequence numbers are allocated after the highest original ID for
-        # this ROW, including IDs on MUs that are not in the current cluster.
-        suffixes = [int(x[len(prefix)+1:]) for x in reserved
-                    if x.startswith(prefix+'-') and x[len(prefix)+1:].isdigit()]
-        seq = max(suffixes, default=0) + 1
-        def order(i):
-            name = out.at[i, 'SOURCE_MU_ID']; base, _, tail = name.rpartition('-')
-            return (base.upper(), int(tail) if tail.isdigit() else -1, name)
-        for i in sorted(indexes, key=order):
-            name = f'{prefix}-{seq}'
-            while name.upper() in reserved:
-                seq += 1; name = f'{prefix}-{seq}'
-            names[i] = name; reserved.add(name.upper()); seq += 1
-    for i, r in out.iterrows():
-        target = row_key(r['ROW'])
-        if target == original_rows.iloc[i]:
-            continue
-        if owner.get(i) != target or i not in names:
-            # Do not publish an AOI-only ownership change contradicted by SoW.
-            old = sow_refs.get(original_rows.iloc[i], (txt(r.get('MU_ROW_RAW')).replace('-', '_'), None))[0]
-            out.at[i, 'ROW'] = old
-            qa.append({'ROW': r['ROW'], 'MU_ID': r['SOURCE_MU_ID'], 'SOURCE_ROW': old,
-                       'ASSIGNED_ROW': old, 'REASON': 'MU_REASSIGNMENT_NOT_EXCLUSIVE_IN_SOW', 'SEVERITY': 'REVIEW'})
-            continue
-        out.at[i, 'MU_ID'] = names[i]
-        qa.append({'ROW': r['ROW'], 'MU_ID': r['SOURCE_MU_ID'], 'SOURCE_ROW': sow_refs[original_rows.iloc[i]][0],
-                   'ASSIGNED_ROW': r['ROW'], 'DELIVERY_MU_ID': names[i],
-                   'REASON': 'MU_DELIVERY_ID_RENAMED', 'SEVERITY': 'INFO'})
-    if out['MU_ID'].str.upper().duplicated().any():
-        raise RuntimeError('Duplicate delivery MU_ID: no MU export permitted')
-    return out
-
-
 def run_geometry_stage(
     wires_path: Path,
     points_path: Path,
@@ -13565,7 +13493,7 @@ def run_points_stage(
                 mg=management_units[management_units['ROW']==row].copy()
                 if mg.empty: continue
                 out=delivery_dir(deliverables,'management_units',row=row)/f"{safe_filename(row)}_Management_Unit_{year}.shp"
-                internal={'MU_IDX','MU_LAYER','MU_ROW_RAW','SOURCE_MU_ID'}
+                internal={'MU_IDX','MU_LAYER','MU_ROW_RAW'}
                 cols=[c for c in mg.columns if c not in internal and c!='geometry']+['geometry']
                 _write_clean_shapefile(mg,out,cols)
                 inventory.append({'PRODUCT':'Management Units','ROW':row,'DELIVERY_FILE':out.name,'STATUS':'WRITTEN'})
