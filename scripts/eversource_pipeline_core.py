@@ -9385,7 +9385,8 @@ def spans_one_row_per_feature(span_edges):
                                   out.get("RECOVERED_ROWS", pd.Series([""] * len(out))))
     ]
     out["ROW"] = out["ROWS"].map(_split_rows)
-    out = out.explode(["ROW", "ROW_RULE"]).drop(columns=["ROWS"])
+    # Use pandas multi-column explode; GeoPandas only accepts a single column.
+    out = pd.DataFrame(out).explode(["ROW", "ROW_RULE"]).drop(columns=["ROWS"])
     return gpd.GeoDataFrame(out.reset_index(drop=True), geometry="geometry", crs=span_edges.crs)
 
 
