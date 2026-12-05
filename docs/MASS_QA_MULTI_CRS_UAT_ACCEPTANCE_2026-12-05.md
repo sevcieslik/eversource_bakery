@@ -1,0 +1,3 @@
+# Multi-CRS UAT acceptance — 2026-12-05
+
+User confirmed that circuit 3419 looks correct in both EPSG:6434 and EPSG:6492 following visual inspection. This accepts the complete-circuit-per-CRS UAT fixture (C4/C23, 210 P45 structures per projection), not native-fragment partitioning. Reference docs/MASS_QA_COMPLETE_MULTI_CRS_DECISION_2026-12-05.md and docs/MASS_QA_VALIDATED_FOLDER_POLICY_2026-12-05.md. 107 previously accepted visually as single-CRS cross-cluster fixture. Preserve both as regression fixtures. No automatic approval of 1394/1976 overlap or other unresolved cases. No change to tracker/DoT, source geometry or formal release status; final DBF and independent validation requirements remain.
